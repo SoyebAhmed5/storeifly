@@ -4,7 +4,11 @@ import z from "zod";
 import { getAuth } from "@clerk/express";
 import { getLocalUser } from "../lib/users.js";
 import { db } from "../db/index.js";
-import { CheckoutSessionLine, checkoutSessions, products } from "../db/schema.js";
+import {
+  CheckoutSessionLine,
+  checkoutSessions,
+  products,
+} from "../db/schema.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { polarCreateCheckout } from "../lib/polar.js";
 
@@ -77,7 +81,7 @@ export async function createCheckout(req: Request, res: Response, next: NextFunc
 
     if (totalCents < 10) {
       res.status(400).json({
-        error: "Total below Polar minimum (e.g. INR requires at least 10 cents)",
+        error: "Total below Polar minimum (e.g. USD requires at least 10 cents)",
       });
       return;
     }
@@ -88,7 +92,7 @@ export async function createCheckout(req: Request, res: Response, next: NextFunc
         userId: localUser.id,
         lines,
         totalCents,
-        currency: "inr",
+        currency: "usd",
       })
       .returning();
 
@@ -101,7 +105,7 @@ export async function createCheckout(req: Request, res: Response, next: NextFunc
         [env.POLAR_CHECKOUT_PRODUCT_ID]: [
           {
             amount_type: "fixed",
-            price_currency: "inr",
+            price_currency: "usd",
             price_amount: totalCents,
           },
         ],

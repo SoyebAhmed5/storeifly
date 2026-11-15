@@ -35,39 +35,69 @@ export default function useCartPage() {
     return sum + p.priceCents * line.quantity;
   }, 0);
 
+//   async function checkout() {
+//     setCheckoutLoading(true);
+
+//     // try {
+//       const body = {
+//         items: items.map((i) => ({
+//           productId: i.productId,
+//           quantity: i.quantity,
+//         })),
+//       };
+
+//       const res = await apiFetch("/api/checkout", {
+//         getToken,
+//         method: "POST",
+//         body,
+//       });
+
+//       if (res?.checkoutUrl) {
+//         window.location.href = res.checkoutUrl;
+//         return;
+//       }
+
+// // FOR DEBUGGING PURPOSES, COMMENTING OUT THE ERROR THROWING AND FINALLY BLOCK
+    
+//     //   throw new Error("Checkout URL was not returned");
+//     // } catch (error) {
+//     //   console.error("Checkout failed:", error);
+//     //   throw error;
+//     // }
+//     // finally {
+//     //   setCheckoutLoading(false);
+//       // }
+//       setCheckoutLoading(false);
+  //   }
+  
   async function checkout() {
     setCheckoutLoading(true);
 
-    // try {
+    try {
       const body = {
-        items: items.map((i) => ({
-          productId: i.productId,
-          quantity: i.quantity,
+        items: items.map((item) => ({
+          productId: item.productId,
+          quantity: item.quantity,
         })),
       };
 
-      const res = await apiFetch("/api/checkout", {
+      const result = await apiFetch("/api/checkout", {
         getToken,
         method: "POST",
         body,
       });
 
-      if (res?.checkoutUrl) {
-        window.location.href = res.checkoutUrl;
-        return;
+      if (!result?.checkoutUrl) {
+        throw new Error("Checkout URL not received");
       }
 
-// FOR DEBUGGING PURPOSES, COMMENTING OUT THE ERROR THROWING AND FINALLY BLOCK
-    
-    //   throw new Error("Checkout URL was not returned");
-    // } catch (error) {
-    //   console.error("Checkout failed:", error);
-    //   throw error;
-    // }
-    // finally {
-    //   setCheckoutLoading(false);
-      // }
+      window.location.href = result.checkoutUrl;
+    } catch (error) {
+      console.error("Checkout failed:", error);
+      alert(error.message || "Unable to process checkout.");
+    } finally {
       setCheckoutLoading(false);
+    }
   }
 
   return {
