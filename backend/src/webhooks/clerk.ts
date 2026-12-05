@@ -8,6 +8,7 @@ import { eq } from "drizzle-orm";
 
 export async function clerkWebhookHandler(req: Request, res: Response) {
   const env = getEnv();
+  console.error("[CLERK DEBUG] Handler caught an error for:", req.originalUrl);
 
   try {
     // webhook verification needs a shared secret; without it we cannot trust incoming POSTs.

@@ -3,37 +3,52 @@ import { getEnv } from "../lib/env.js";
 import { checkoutSessions, orderItems, orders } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { db } from "../db/index.js";
-import { Webhook } from "standardwebhooks";
+import { webhooks } from "@polar-sh/sdk/2026-04";
 
 function headerString(headers: Request["headers"], name: string) {
   const value = headers[name];
   return Array.isArray(value) ? value[0] : value;
 }
 
-function checkoutSessionIdFromMetadata(order: Record<string, unknown>) {
+function checkoutSessionIdFromMetadata(
+  order: Record<string, unknown>,
+) {
   const metadata = order.metadata;
-  if (!metadata || typeof metadata !== "object") return undefined;
-  const sessionId = (metadata as Record<string, unknown>).checkout_session_id;
+
+  if (!metadata || typeof metadata !== "object") {
+    return undefined;
+  }
+
+  const sessionId = (metadata as Record<string, unknown>)
+    .checkout_session_id;
+
   return typeof sessionId === "string" ? sessionId : undefined;
 }
 
-async function alreadyPaid(polarOrderId?: string, checkoutId?: string) {
+async function alreadyPaid(
+  polarOrderId?: string,
+  checkoutId?: string,
+) {
   if (polarOrderId) {
     const [row] = await db
       .select()
       .from(orders)
       .where(eq(orders.polarOrderId, polarOrderId))
       .limit(1);
+
     if (row?.status === "paid") return true;
   }
+
   if (checkoutId) {
     const [row] = await db
       .select()
       .from(orders)
       .where(eq(orders.polarCheckoutId, checkoutId))
       .limit(1);
+
     if (row?.status === "paid") return true;
   }
+
   return false;
 }
 
@@ -57,12 +72,13 @@ async function fulfillCheckoutSession(
         userId: session.userId,
         status: "paid",
         totalCents: session.totalCents,
-        polarCheckoutId: checkoutId ?? session.polarCheckoutId ?? null,
+        polarCheckoutId:
+          checkoutId ?? session.polarCheckoutId ?? null,
         ...(polarOrderId ? { polarOrderId } : {}),
       })
       .returning();
 
-    if (session.lines.length) {
+    if (session.lines.length > 0) {
       await tx.insert(orderItems).values(
         session.lines.map((line) => ({
           orderId: order.id,
@@ -73,35 +89,71 @@ async function fulfillCheckoutSession(
       );
     }
 
-    await tx.delete(checkoutSessions).where(eq(checkoutSessions.id, sessionId));
+    await tx
+      .delete(checkoutSessions)
+      .where(eq(checkoutSessions.id, sessionId));
 
     return true;
   });
 }
 
-export async function polarWebhookHandler(req: Request, res: Response) {
+export async function polarWebhookHandler(
+  req: Request,
+  res: Response,
+) {
   const env = getEnv();
 
+  console.log("[POLAR DEBUG] Handler entered");
+
+  if (!env.POLAR_WEBHOOK_SECRET) {
+    res.status(503).send("Polar webhooks not configured");
+    return;
+  }
+
+  if (!(req.body instanceof Buffer)) {
+    console.error("[Polar webhook] Request body is not a Buffer");
+    res.status(400).json({ error: "Invalid webhook body" });
+    return;
+  }
+
+  const raw = req.body;
+
+  const id = headerString(req.headers, "webhook-id");
+  const ts = headerString(req.headers, "webhook-timestamp");
+  const sig = headerString(req.headers, "webhook-signature");
+
+  if (!id || !ts || !sig) {
+    res.status(400).json({ error: "Missing webhook headers" });
+    return;
+  }
+
+  // Verify the webhook using the official Polar SDK.
   try {
-    if (!env.POLAR_WEBHOOK_SECRET) {
-      res.status(503).send("Polar webhooks not configured");
-      return;
-    }
+    console.log("[Polar webhook] Starting official SDK verification");
 
-    const raw = req.body instanceof Buffer ? req.body : Buffer.from(String(req.body));
-    const wh = new Webhook(Buffer.from(env.POLAR_WEBHOOK_SECRET, "utf8").toString("base64"));
+    await webhooks.validateEvent(
+      raw,
+      {
+        "webhook-id": id,
+        "webhook-timestamp": ts,
+        "webhook-signature": sig,
+      },
+      env.POLAR_WEBHOOK_SECRET,
+    );
 
-    const id = headerString(req.headers, "webhook-id");
-    const ts = headerString(req.headers, "webhook-timestamp");
-    const sig = headerString(req.headers, "webhook-signature");
+    console.log(
+      "[Polar webhook] Signature verification successful",
+    );
+  } catch (err) {
+    console.error("[Polar webhook] Verification failed:", {
+      error: err instanceof Error ? err.message : String(err),
+    });
 
-    if (!id || !ts || !sig) {
-      res.status(400).json({ error: "Missing webhook headers" });
-      return;
-    }
+    res.status(400).json({ error: "Invalid webhook signature" });
+    return;
+  }
 
-    wh.verify(raw, { "webhook-id": id, "webhook-timestamp": ts, "webhook-signature": sig });
-
+  try {
     const event = JSON.parse(raw.toString("utf8")) as {
       type: string;
       data?: Record<string, unknown>;
@@ -109,42 +161,75 @@ export async function polarWebhookHandler(req: Request, res: Response) {
 
     if (event.type === "order.paid" && event.data) {
       const data = event.data;
-      const polarOrderId = typeof data.id === "string" ? data.id : undefined;
-      const checkoutId = typeof data.checkout_id === "string" ? data.checkout_id : undefined;
+
+      const polarOrderId =
+        typeof data.id === "string" ? data.id : undefined;
+
+      const checkoutId =
+        typeof data.checkout_id === "string"
+          ? data.checkout_id
+          : undefined;
+
+      if (await alreadyPaid(polarOrderId, checkoutId)) {
+        console.log("[Polar webhook] Duplicate paid order");
+        res.json({ ok: true, duplicate: true });
+        return;
+      }
+
+      const sessionId =
+        checkoutSessionIdFromMetadata(data);
+
+      if (!sessionId) {
+        console.error(
+          "[Polar webhook] Missing checkout_session_id metadata",
+          { checkoutId },
+        );
+
+        res.status(500).json({
+          error: "Checkout session ID missing",
+        });
+        return;
+      }
+
+      const fulfilled = await fulfillCheckoutSession(
+        sessionId,
+        polarOrderId,
+        checkoutId,
+      );
+
+      if (fulfilled) {
+        console.log(
+          "[Polar webhook] Order and order items saved successfully",
+          { polarOrderId, checkoutId },
+        );
+
+        res.json({ ok: true });
+        return;
+      }
 
       if (await alreadyPaid(polarOrderId, checkoutId)) {
         res.json({ ok: true, duplicate: true });
         return;
       }
 
-      const sessionId = checkoutSessionIdFromMetadata(data);
+      console.error(
+        "[Polar webhook] Checkout session not found",
+        { sessionId, checkoutId },
+      );
 
-      if (sessionId) {
-        const ok = await fulfillCheckoutSession(sessionId, polarOrderId, checkoutId);
-
-        if (ok) {
-          res.json({ ok: true });
-          return;
-        }
-
-        if (await alreadyPaid(polarOrderId, checkoutId)) {
-          res.json({ ok: true, duplicate: true });
-          return;
-        }
-
-        console.error("Polar order.paid: could not fulfill checkout session", {
-          sessionId,
-          checkoutId,
-        });
-
-        res.status(500).json({ error: "Checkout fulfillment failed" });
-        return;
-      }
+      res.status(500).json({
+        error: "Checkout fulfillment failed",
+      });
+      return;
     }
 
+    // Acknowledge other events without fulfillment.
     res.json({ ok: true });
   } catch (err) {
-    console.error("Polar webhook error", err);
-    res.status(400).json({ error: "Invalid webhook" });
+    console.error("[Polar webhook] Processing error:", err);
+
+    res.status(500).json({
+      error: "Webhook processing failed",
+    });
   }
 }
